@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 
 import pytest
-import sqlalchemy as sa
+from oa_configurator import ConnectionConfig, GenericDatabaseConfig, Resolver, StackConfig
 from sqlalchemy.orm import Session
 
 pytest.importorskip("hemonc_alchemy")
@@ -26,11 +26,15 @@ from groundstore.hemonc import HemoncRegimenLookup
 
 
 def test_hemonc_regimen_lookup_enriches_components_and_indications() -> None:
-    engine = sa.create_engine("sqlite://")
-    Base.metadata.create_all(engine)
+    stack = StackConfig.for_session(
+        connections={"local": ConnectionConfig(dialect="sqlite", database_name=":memory:")},
+        databases={"hemonc": GenericDatabaseConfig(connection="local")},
+    )
+    lookup = HemoncRegimenLookup.from_database(Resolver(stack).resolve_database("hemonc"))
     try:
+        Base.metadata.create_all(lookup.engine)
         captured_at = datetime(2026, 1, 1, tzinfo=UTC)
-        with Session(engine) as session:
+        with Session(lookup.engine) as session:
             session.add(
                 Regimens(
                     id=1,
@@ -58,6 +62,7 @@ def test_hemonc_regimen_lookup_enriches_components_and_indications() -> None:
                     portion="induction",
                     regimen="Example regimen",
                     regimen_cui=7001,
+                    seqrelwhat="-",
                     step_number="1 of 1 (default)",
                     variant="Example regimen variant",
                     variant_cui=9001,
@@ -92,7 +97,6 @@ def test_hemonc_regimen_lookup_enriches_components_and_indications() -> None:
             )
             session.commit()
 
-        lookup = HemoncRegimenLookup(engine)
         payload = lookup.lookup(("7001", "not-a-cui"))["7001"]
         assert payload["regimen"]["regimen_name"] == "Example regimen"
         assert payload["components"][0]["component_cui"] == 8001
@@ -121,4 +125,4 @@ def test_hemonc_regimen_lookup_enriches_components_and_indications() -> None:
         ]["regimen"]["regimen_cui"] == 7001
         assert "target_enrichments" not in enriched[0]["candidates"][1]
     finally:
-        engine.dispose()
+        lookup.close()

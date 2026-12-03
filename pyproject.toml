@@ -17,16 +17,16 @@ dev = [
 ]
 tui = [
     "groundskeeping>=0.9.0,<0.10",
-    "omop-alchemy>=2,<3",
+    "omop-alchemy>=3.0.1,<4",
     "psycopg[binary]>=3.2,<4",
 ]
 
 omop = [
-    "omop-alchemy>=2,<3",
+    "omop-alchemy>=3.0.1,<4",
 ]
 
 cancer = [
-    "omop-alchemy>=2,<3",
+    "omop-alchemy>=3.0.1,<4",
 ]
 
 hemonc = [

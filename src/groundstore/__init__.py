@@ -28,12 +28,13 @@ from .enrichment import (
     close_enrichers,
     enrich_candidate_targets,
 )
-from .store import MappingStore
+from .store import MappingAppendConflict, MappingStore, MappingSubmission, MappingWriteTimeout
 
 __all__ = [
     "DecisionOrigin",
     "DecisionStatus",
     "LifecycleStatus",
+    "MappingAppendConflict",
     "MappingCandidateEnricher",
     "MappingCandidateSpec",
     "MappingDecisionSpec",
@@ -50,6 +51,8 @@ __all__ = [
     "MappingRunSpec",
     "MappingRunSummary",
     "MappingStore",
+    "MappingSubmission",
+    "MappingWriteTimeout",
     "apply_candidate_enrichers",
     "close_enrichers",
     "create_groundstore_engine",

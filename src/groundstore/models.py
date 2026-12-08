@@ -285,3 +285,30 @@ class MappingDecisionEvent(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
     decision: Mapped[MappingDecision] = relationship(back_populates="history")
+
+
+class MappingDecisionSubmission(Base):
+    """Durable receipt for an append call, stored with the decision."""
+
+    __tablename__ = "mapping_decision_submissions"
+
+    scope: Mapped[str] = mapped_column(String(255), primary_key=True)
+    idempotency_key: Mapped[str] = mapped_column(String(128), primary_key=True)
+    payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    decision_id: Mapped[str] = mapped_column(
+        ForeignKey("mapping_decisions.id", ondelete="CASCADE"), nullable=False
+    )
+    receipt: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    decision: Mapped[MappingDecision] = relationship()
+
+
+class MappingRunReview(Base):
+    """Operator-managed review scope, separate from the run's processing state."""
+
+    __tablename__ = "mapping_run_reviews"
+
+    run_id: Mapped[str] = mapped_column(
+        ForeignKey("mapping_runs.id", ondelete="CASCADE"), primary_key=True
+    )
+    opened_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

@@ -377,7 +377,7 @@ def _evidence_payload(evidence: MappingEvidence) -> dict[str, Any]:
 
 
 def _decision_payload(decision: MappingDecision) -> dict[str, Any]:
-    return {
+    payload = {
         "id": decision.id,
         "input_id": decision.input_id,
         "decision_version": decision.decision_version,
@@ -389,6 +389,14 @@ def _decision_payload(decision: MappingDecision) -> dict[str, Any]:
         "metadata": decision.metadata_,
         "decided_at": decision.decided_at.isoformat(),
     }
+    if "principal_kind" in decision.metadata_:
+        payload.update(
+            {
+                name: decision.metadata_.get(name)
+                for name in ("principal_kind", "principal", "claimed_by")
+            }
+        )
+    return payload
 
 
 def _event_payload(event: MappingDecisionEvent) -> dict[str, Any]:

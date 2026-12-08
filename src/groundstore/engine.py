@@ -29,18 +29,21 @@ def create_groundstore_engine(
     if resolved_database is not None:
         engine = resolved_database.create_engine(**engine_kwargs)
     elif resolver is not None:
-        engine = resolver.resolve_database(database_name).create_engine(**engine_kwargs)
+        resolved_database = resolver.resolve_database(database_name)
+        engine = resolved_database.create_engine(**engine_kwargs)
     elif url is not None:
         engine = sa.create_engine(url, **engine_kwargs)
     else:
-        engine = (
-            Resolver.from_active_config()
-            .resolve_database(database_name)
-            .create_engine(**engine_kwargs)
-        )
+        resolved_database = Resolver.from_active_config().resolve_database(database_name)
+        engine = resolved_database.create_engine(**engine_kwargs)
 
     if execution_options:
         engine = engine.execution_options(**dict(execution_options))
+    if resolved_database is not None and resolved_database.schema_name is not None:
+        schema_map = engine.get_execution_options().get("schema_translate_map", {})
+        engine = engine.execution_options(
+            schema_translate_map={**schema_map, None: resolved_database.schema_name}
+        )
     if engine.dialect.name == "sqlite":
         _enable_sqlite_foreign_keys(engine)
     return engine

@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from types import TracebackType
 from typing import Any, Literal, Self, cast
 from uuid import uuid4
 
 from oa_configurator import ResolvedDatabase, Resolver
 from pydantic import ValidationError
-from sqlalchemy import Engine, and_, func, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import Engine, and_, func, inspect, select, text
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session, aliased, sessionmaker
+from sqlalchemy.schema import CreateSchema
 
 from .contracts import (
     DecisionOrigin,
@@ -32,10 +35,12 @@ from .models import (
     MappingDecision,
     MappingDecisionCandidate,
     MappingDecisionEvent,
+    MappingDecisionSubmission,
     MappingEvidence,
     MappingInput,
     MappingOverride,
     MappingRun,
+    MappingRunReview,
 )
 
 
@@ -44,6 +49,40 @@ class _Unset:
 
 
 _UNSET = _Unset()
+
+
+class MappingAppendConflict(ValueError):
+    def __init__(self, target: str, message: str, *, revision: int | None = None) -> None:
+        super().__init__(message)
+        self.target = target
+        self.revision = revision
+
+
+class MappingWriteTimeout(TimeoutError):
+    """The write lock timed out before the submission could be committed."""
+
+
+@dataclass(frozen=True)
+class MappingSubmission:
+    scope: str
+    source_namespace: str
+    target_system: str
+    run_id: str | None
+    idempotency_key: str
+    expected_revision: int
+
+    def payload_hash(self, input_id: str, run_id: str, spec: MappingDecisionSpec) -> str:
+        payload = spec.model_dump(mode="json")
+        payload["metadata"].pop("plugin_version", None)
+        payload.update(
+            input_id=input_id,
+            run_id=run_id,
+            source_namespace=self.source_namespace,
+            target_system=self.target_system,
+            expected_revision=self.expected_revision,
+        )
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 class MappingStore:
@@ -56,13 +95,102 @@ class MappingStore:
             create_schema(engine)
 
     @classmethod
-    def from_url(cls, url: str, **engine_kwargs: Any) -> MappingStore:
-        return cls(create_groundstore_engine(url, **engine_kwargs))
+    def from_url(
+        cls, url: str, *, initialize: bool = True, **engine_kwargs: Any
+    ) -> MappingStore:
+        return cls(create_groundstore_engine(url, **engine_kwargs), initialize=initialize)
 
     @classmethod
-    def from_database(cls, database: ResolvedDatabase, **engine_kwargs: Any) -> MappingStore:
+    def from_database(
+        cls, database: ResolvedDatabase, *, initialize: bool = True, **engine_kwargs: Any
+    ) -> MappingStore:
         """Create a store from an already-resolved OA database resource."""
-        return cls(create_groundstore_engine(resolved_database=database, **engine_kwargs))
+        if not initialize:
+            engine_kwargs.setdefault("register_claims", False)
+        return cls(
+            create_groundstore_engine(resolved_database=database, **engine_kwargs),
+            initialize=initialize,
+        )
+
+    def initialize_schema(self) -> None:
+        schema = self.engine.get_execution_options().get("schema_translate_map", {}).get(None)
+        if schema is not None and self.engine.dialect.name == "postgresql":
+            inspector = inspect(self.engine)
+            if (
+                inspector.default_schema_name != schema
+                and not inspector.has_table(MappingRun.__tablename__, schema=schema)
+                and inspector.has_table(MappingRun.__tablename__)
+            ):
+                raise ValueError(
+                    "Mapping tables already exist on the default search path. Configure mapping_db "
+                    "to their schema or move the existing store before initializing a new schema."
+                )
+            with self.engine.begin() as connection:
+                connection.execute(CreateSchema(schema, if_not_exists=True))
+        create_schema(self.engine)
+
+    def append_schema_ready(self) -> bool:
+        if not self._database_exists():
+            return False
+        schema_map = self.engine.get_execution_options().get("schema_translate_map", {})
+        inspector = inspect(self.engine)
+        return all(
+            inspector.has_table(table.__tablename__, schema=schema_map.get(None))
+            for table in (MappingDecisionSubmission, MappingRunReview)
+        )
+
+    def mapping_schema_ready(self) -> bool:
+        if not self._database_exists():
+            return False
+        schema_map = self.engine.get_execution_options().get("schema_translate_map", {})
+        return inspect(self.engine).has_table(MappingRun.__tablename__, schema=schema_map.get(None))
+
+    def _database_exists(self) -> bool:
+        name = self.engine.url.database
+        return (
+            self.engine.dialect.name != "sqlite"
+            or name in (None, ":memory:")
+            or Path(name).is_file()
+        )
+
+    def set_run_review_open(
+        self, run_id: str, *, source_namespace: str, target_system: str, review_open: bool
+    ) -> None:
+        """Open or close an existing run for targeted review submissions."""
+        with self._session_factory() as session:
+            self._begin_decision_write(session)
+            run = session.scalar(
+                select(MappingRun.id)
+                .where(
+                    MappingRun.id == run_id,
+                    MappingRun.source_namespace == source_namespace,
+                    MappingRun.target_system == target_system,
+                )
+                .with_for_update()
+            )
+            if run is None:
+                raise KeyError(run_id)
+            review = session.get(MappingRunReview, run_id)
+            if review is None and review_open:
+                session.add(MappingRunReview(run_id=run_id, opened_at=_now()))
+            elif review is not None:
+                if review_open and review.closed_at is not None:
+                    review.opened_at = _now()
+                    review.closed_at = None
+                elif not review_open and review.closed_at is None:
+                    review.closed_at = _now()
+            session.commit()
+
+    def is_run_review_open(self, run_id: str) -> bool:
+        with self._session_factory() as session:
+            return (
+                session.scalar(
+                    select(MappingRunReview.run_id).where(
+                        MappingRunReview.run_id == run_id, MappingRunReview.closed_at.is_(None)
+                    )
+                )
+                is not None
+            )
 
     @classmethod
     def from_resolver(
@@ -319,67 +447,246 @@ class MappingStore:
                 session.commit()
             return evidence
 
-    def record_decision(self, input_id: str, spec: MappingDecisionSpec) -> MappingDecision:
+    def record_decision(
+        self, input_id: str, spec: MappingDecisionSpec, *, expected_revision: int | None = None
+    ) -> MappingDecision:
         """Append a decision version and its immutable history event."""
         with self._session_factory() as session:
+            self._begin_decision_write(session)
             input_record = session.scalar(
-                select(MappingInput)
-                .where(MappingInput.id == input_id)
-                .with_for_update()
+                select(MappingInput).where(MappingInput.id == input_id).with_for_update()
             )
             if input_record is None:
                 raise KeyError(f"unknown mapping input: {input_id}")
-            if len(spec.selected_candidate_ids) != len(set(spec.selected_candidate_ids)):
-                raise ValueError("selected candidates must be unique")
-            selected = list(
-                session.scalars(
-                    select(MappingCandidate).where(
-                        MappingCandidate.input_id == input_id,
-                        MappingCandidate.id.in_(spec.selected_candidate_ids),
-                    )
-                )
-            )
-            if len(selected) != len(set(spec.selected_candidate_ids)):
-                raise ValueError("all selected candidates must belong to the input")
-            latest = session.scalar(
-                select(MappingDecision)
-                .where(MappingDecision.input_id == input_id)
-                .order_by(MappingDecision.decision_version.desc())
-            )
-            version = 1 if latest is None else latest.decision_version + 1
-            decision_origin = spec.decision_origin or (
-                DecisionOrigin.OPERATOR_REVIEW
-                if "operator_review" in spec.reason_codes or spec.decided_by is not None
-                else DecisionOrigin.ALGORITHM
-            )
-            decision = MappingDecision(
-                id=_id(),
-                input_id=input_id,
-                decision_version=version,
-                decision_status=spec.decision_status.value,
-                decision_origin=decision_origin.value,
-                outcome_code=spec.outcome_code,
-                reason_codes=spec.reason_codes,
-                decided_by=spec.decided_by,
-                metadata_=spec.metadata,
-                decided_at=_now(),
-            )
-            decision.selected_candidates = selected
-            decision.history.append(
-                MappingDecisionEvent(
-                    id=_id(),
-                    event_type="decision_recorded",
-                    detail={
-                        "decision_status": spec.decision_status.value,
-                        "decision_version": version,
-                        "decision_origin": decision_origin.value,
-                    },
-                    created_at=_now(),
-                )
-            )
-            session.add(decision)
+            latest = self._latest_in_session(session, input_id)
+            if expected_revision is not None:
+                self._require_revision(latest, expected_revision)
+            selected = self._validate_decision(session, input_id, spec)
+            decision = self._insert_decision(session, input_id, spec, latest, selected)
             session.commit()
             return decision
+
+    def append_decision(
+        self,
+        input_id: str,
+        spec: MappingDecisionSpec,
+        submission: MappingSubmission,
+        *,
+        validate: Callable[[MappingDecisionSpec], None] | None = None,
+    ) -> dict[str, Any]:
+        """Validate, append and retain a receipt in one store transaction."""
+        dialect = self.engine.dialect.name
+        if dialect not in {"postgresql", "sqlite"}:
+            raise ValueError("Decision appends support PostgreSQL and SQLite.")
+        with self._session_factory() as session:
+            if dialect == "postgresql":
+                session.connection(execution_options={"isolation_level": "READ COMMITTED"})
+            self._begin_decision_write(session)
+            run = self._lock_review_target(session, input_id, submission)
+            payload_hash = submission.payload_hash(input_id, run.id, spec)
+            if receipt := self._replay_decision(session, submission, payload_hash):
+                return receipt
+
+            if validate is not None:
+                validate(spec)
+            selected = self._validate_decision(session, input_id, spec)
+            latest = self._latest_in_session(session, input_id)
+            self._require_revision(latest, submission.expected_revision)
+            stored_spec = spec.model_copy(
+                update={
+                    "metadata": {**spec.metadata, "target_release": run.target_release},
+                }
+            )
+            decision = self._insert_decision(session, input_id, stored_spec, latest, selected)
+            receipt = {
+                "record_id": decision.id,
+                "revision": decision.decision_version,
+                "supersedes": latest.id if latest is not None else None,
+                "duplicate": False,
+                "principal_kind": spec.metadata["principal_kind"],
+            }
+            session.add(
+                MappingDecisionSubmission(
+                    scope=submission.scope,
+                    idempotency_key=submission.idempotency_key,
+                    payload_hash=payload_hash,
+                    decision=decision,
+                    receipt=receipt,
+                )
+            )
+            try:
+                session.commit()
+            except OperationalError as exc:
+                self._raise_sqlite_timeout(exc)
+                raise
+            except IntegrityError:
+                session.rollback()
+                self._lock_review_target(session, input_id, submission)
+                if replay := self._replay_decision(session, submission, payload_hash):
+                    return replay
+                self._require_revision(
+                    self._latest_in_session(session, input_id), submission.expected_revision
+                )
+                raise
+            return receipt
+
+    @staticmethod
+    def _open_run_scope(source_namespace: str, target_system: str):
+        return (
+            select(MappingRun.id)
+            .join(MappingRunReview)
+            .where(
+                MappingRun.source_namespace == source_namespace,
+                MappingRun.target_system == target_system,
+                MappingRunReview.closed_at.is_(None),
+            )
+        )
+
+    def latest_open_review_run(self, source_namespace: str, *, target_system: str) -> str | None:
+        with self._session_factory() as session:
+            return session.scalar(self._latest_open_run_query(source_namespace, target_system))
+
+    def _latest_open_run_query(self, source_namespace: str, target_system: str):
+        return (
+            self._open_run_scope(source_namespace, target_system)
+            .order_by(MappingRun.created_at.desc(), MappingRun.id.desc())
+            .limit(1)
+        )
+
+    def _lock_review_target(
+        self, session: Session, input_id: str, submission: MappingSubmission
+    ) -> MappingRun:
+        if submission.run_id is None:
+            allowed_run = self._latest_open_run_query(
+                submission.source_namespace, submission.target_system
+            )
+        else:
+            allowed_run = self._open_run_scope(
+                submission.source_namespace, submission.target_system
+            ).where(MappingRun.id == submission.run_id)
+        run = session.scalar(
+            select(MappingRun)
+            .join(MappingInput, MappingInput.run_id == MappingRun.id)
+            .join(MappingRunReview)
+            .where(
+                MappingRun.id == allowed_run.scalar_subquery(),
+                MappingRunReview.closed_at.is_(None),
+                MappingInput.id == input_id,
+                MappingInput.source_namespace == submission.source_namespace,
+            )
+            .with_for_update(of=(MappingRunReview, MappingInput))
+        )
+        if run is None:
+            raise KeyError(input_id)
+        return run
+
+    def _begin_decision_write(self, session: Session) -> None:
+        if self.engine.dialect.name == "sqlite":
+            # SQLite omits FOR UPDATE. Obtain its write lock before reading the head.
+            session.execute(text("PRAGMA busy_timeout = 5000"))
+            try:
+                session.execute(text("BEGIN IMMEDIATE"))
+            except OperationalError as exc:
+                self._raise_sqlite_timeout(exc)
+                raise
+
+    @staticmethod
+    def _raise_sqlite_timeout(exc: OperationalError) -> None:
+        sqlite_code = getattr(exc.orig, "sqlite_errorcode", 0)
+        if (sqlite_code & 0xFF) in (5, 6):  # SQLITE_BUSY / SQLITE_LOCKED
+            raise MappingWriteTimeout("The mapping store is busy.") from exc
+
+    @staticmethod
+    def _require_revision(latest: MappingDecision | None, expected: int) -> None:
+        revision = latest.decision_version if latest is not None else 0
+        if revision != expected:
+            raise MappingAppendConflict(
+                "expected_revision", "The mapping decision revision changed.", revision=revision
+            )
+
+    @staticmethod
+    def _replay_decision(
+        session: Session, submission: MappingSubmission, payload_hash: str
+    ) -> dict[str, Any] | None:
+        prior = session.get(
+            MappingDecisionSubmission, (submission.scope, submission.idempotency_key)
+        )
+        if prior is None:
+            return None
+        if prior.payload_hash != payload_hash:
+            raise MappingAppendConflict(
+                "idempotency_key", "The key already identifies a different submission."
+            )
+        return {**prior.receipt, "duplicate": True}
+
+    @staticmethod
+    def _latest_in_session(session: Session, input_id: str) -> MappingDecision | None:
+        return session.scalar(
+            select(MappingDecision)
+            .where(MappingDecision.input_id == input_id)
+            .order_by(MappingDecision.decision_version.desc())
+            .limit(1)
+        )
+
+    @staticmethod
+    def _validate_decision(
+        session: Session, input_id: str, spec: MappingDecisionSpec
+    ) -> list[MappingCandidate]:
+        if len(spec.selected_candidate_ids) != len(set(spec.selected_candidate_ids)):
+            raise ValueError("selected candidates must be unique")
+        selected = list(
+            session.scalars(
+                select(MappingCandidate).where(
+                    MappingCandidate.input_id == input_id,
+                    MappingCandidate.id.in_(spec.selected_candidate_ids),
+                )
+            )
+        )
+        if len(selected) != len(set(spec.selected_candidate_ids)):
+            raise ValueError("all selected candidates must belong to the input")
+        return selected
+
+    @staticmethod
+    def _insert_decision(
+        session: Session,
+        input_id: str,
+        spec: MappingDecisionSpec,
+        latest: MappingDecision | None,
+        selected: list[MappingCandidate],
+    ) -> MappingDecision:
+        version = 1 if latest is None else latest.decision_version + 1
+        decision_origin = spec.decision_origin or (
+            DecisionOrigin.OPERATOR_REVIEW
+            if "operator_review" in spec.reason_codes or spec.decided_by is not None
+            else DecisionOrigin.ALGORITHM
+        )
+        decision = MappingDecision(
+            id=_id(),
+            input_id=input_id,
+            decision_version=version,
+            decision_status=spec.decision_status.value,
+            decision_origin=decision_origin.value,
+            outcome_code=spec.outcome_code,
+            reason_codes=spec.reason_codes,
+            decided_by=spec.decided_by,
+            metadata_=spec.metadata,
+            decided_at=_now(),
+        )
+        decision.selected_candidates = selected
+        decision.history.append(
+            MappingDecisionEvent(
+                id=_id(),
+                event_type="decision_recorded",
+                detail={
+                    "decision_status": spec.decision_status.value,
+                    "decision_version": version,
+                    "decision_origin": decision_origin.value,
+                },
+                created_at=_now(),
+            )
+        )
+        session.add(decision)
+        return decision
 
     def upsert_override(self, spec: MappingOverrideSpec) -> MappingOverride:
         """Create or replace the active override for one source identity atomically."""
@@ -552,11 +859,7 @@ class MappingStore:
 
     def latest_decision(self, input_id: str) -> MappingDecision | None:
         with self._session_factory() as session:
-            return session.scalar(
-                select(MappingDecision)
-                .where(MappingDecision.input_id == input_id)
-                .order_by(MappingDecision.decision_version.desc())
-            )
+            return self._latest_in_session(session, input_id)
 
     def get_input(self, input_id: str) -> MappingInput | None:
         """Return one input without relying on lazy relationships."""

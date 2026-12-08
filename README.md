@@ -107,9 +107,17 @@ Groundstore treats mapping results as historical workflow records. A refresh or 
 
 Deletion cascades through the selected run's inputs, candidates, evidence, decisions, and decision history. The library intentionally leaves confirmation and user-interface policy to the application using it.
 
+## Targeted review submissions
+
+Open the store with `initialize=False` in a serving process. Use `initialize_schema()` from setup to add the review-scope and receipt tables, including for an existing database. Configure the schema that already holds the mapping tables when upgrading a store.
+
+An operator opens a run with `set_run_review_open()`. `append_decision()` checks the stored input, namespace, target system, and open run before accepting a review. With an omitted run ID it selects the latest open run for that namespace and target. PostgreSQL and file-backed SQLite support durable appends. The decision and its receipt commit in one transaction.
+
+Processing lifecycle and review outcome are independent. Coverage counts reviews under `decision_origin.operator_review` using the latest decision for each input.
+
 ## Development
 
-Groundstore 0.5 targets oa-configurator 2 and omop-alchemy 2. OMOP enrichment
+Groundstore targets oa-configurator 2 and omop-alchemy 3. OMOP enrichment
 opens the resolved vocabulary endpoint, including deployments where vocabulary
 is separate from the primary CDM database. These read-only lookups do not write
 schema claims. SQLite database configuration must omit schema settings.
